@@ -139,7 +139,7 @@ gate.shutdown();
 
 ## Build & Deploy
 
-Lihat [`PANDUAN-DEPLOY.md`](./PANDUAN-DEPLOY.md) untuk panduan lengkap build lokal, deploy ke release/development, serta troubleshooting umum (409 conflict, locked `target` folder di Windows, dll).
+Lihat [`DEPLOY.md`](./deploy.md) untuk panduan lengkap build lokal, deploy ke release/development, serta troubleshooting umum (409 conflict, locked `target` folder di Windows, dll).
 
 ## Lisensi
 
