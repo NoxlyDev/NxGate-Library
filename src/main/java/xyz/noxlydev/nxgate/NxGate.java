@@ -35,7 +35,7 @@ public class NxGate {
         return sb.toString();
     }
 
-    private static final String LIB_VERSION = "nxgate/1.1.0";
+    private static final String LIB_VERSION = "nxgate/1.2.0";
 
     private String userId;
     private String publicRsaKey;
@@ -48,7 +48,12 @@ public class NxGate {
     private int connectTimeoutMs = 10000;
     private int readTimeoutMs = 10000;
     private boolean augmentMetadata = false;
+    private boolean requireToken = false;
     private java.util.List<String> pinnedSha256 = null;
+    private volatile PublicKey parsedPublicKey;
+    private volatile String lastToken;
+    private volatile TokenInfo lastTokenInfo;
+    private static final int MAX_RESPONSE_BYTES = 64 * 1024;
 
     public NxGate(String userId) {
         this.userId = userId;
@@ -62,8 +67,22 @@ public class NxGate {
 
     public NxGate setPublicRsaKey(String publicRsaKey) {
         this.publicRsaKey = publicRsaKey;
+        this.parsedPublicKey = null;
         return this;
     }
+
+    /**
+     * Reject servers that do not return a signed token (blocks downgrade to the
+     * legacy nonce-only signature, which can be relayed by a fake server).
+     */
+    public NxGate requireToken(boolean enable) {
+        this.requireToken = enable;
+        return this;
+    }
+
+    /** Signed token from the last successful verify/handshake (null if none). */
+    public String getLastToken() { return lastToken; }
+    public TokenInfo getLastTokenInfo() { return lastTokenInfo; }
 
     public NxGate setValidationServer(String validationServer) {
         this.validationServer = validationServer;
@@ -157,28 +176,47 @@ public class NxGate {
                     : null;
             JSONObject response = requestServer(buildUrl(licenseKey, scope, metadata, challenge, productSlug));
 
+            if (!response.has("result") && response.has("status")) {
+                return parseStatus(response.getString("status"));
+            }
+
             if (response.has("error") || !response.has("result")) {
                 if (debug) System.out.println("[NxGate] Error: " + response.optString("error", "no result"));
                 return ValidationType.SERVER_ERROR;
             }
 
             if (response.has("valid") && !response.getBoolean("valid")) {
-                ValidationType result = ValidationType.valueOf(response.getString("result"));
+                ValidationType result = parseStatus(response.getString("result"));
                 return result == ValidationType.VALID ? ValidationType.SERVER_ERROR : result;
             }
 
             if (useChallenges) {
-                if (!response.has("signedChallenge")) {
-                    if (debug) System.out.println("[NxGate] No signed challenge in response");
+                String tok = response.optString("token", null);
+                if (tok != null && !tok.isEmpty()) {
+                    TokenInfo info = parseToken(tok);
+                    if (info == null || !info.matches(licenseKey, scope, productSlug, HWIDProvider.getHWID())
+                            || !challenge.equals(info.nonce)) {
+                        if (debug) System.out.println("[NxGate] Token verification failed");
+                        return ValidationType.FAILED_CHALLENGE;
+                    }
+                    this.lastToken = tok;
+                    this.lastTokenInfo = info;
+                } else if (requireToken) {
+                    if (debug) System.out.println("[NxGate] Server returned no signed token");
                     return ValidationType.FAILED_CHALLENGE;
-                }
-                if (!verifyChallenge(challenge, response.getString("signedChallenge"))) {
-                    if (debug) System.out.println("[NxGate] Challenge verification failed");
-                    return ValidationType.FAILED_CHALLENGE;
+                } else {
+                    if (!response.has("signedChallenge")) {
+                        if (debug) System.out.println("[NxGate] No signed challenge in response");
+                        return ValidationType.FAILED_CHALLENGE;
+                    }
+                    if (!verifyChallenge(challenge, response.getString("signedChallenge"))) {
+                        if (debug) System.out.println("[NxGate] Challenge verification failed");
+                        return ValidationType.FAILED_CHALLENGE;
+                    }
                 }
             }
 
-            return ValidationType.valueOf(response.getString("result"));
+            return parseStatus(response.getString("result"));
         } catch (IOException e) {
             if (debug) e.printStackTrace();
             return ValidationType.CONNECTION_ERROR;
@@ -268,19 +306,30 @@ public class NxGate {
             }
 
             String statusStr = resp.optString("status", resp.optString("result", "SERVER_ERROR"));
-            ValidationType status;
-            try {
-                status = ValidationType.valueOf(statusStr);
-            } catch (Exception e) {
-                status = ValidationType.SERVER_ERROR;
-            }
+            ValidationType status = parseStatus(statusStr);
 
             if (status != ValidationType.VALID) {
                 return HandshakeResult.failure(status, resp.optString("message", "Validation failed: " + status));
             }
 
-            // Verify RSA signed nonce if public key configured
-            if (publicRsaKey != null && !publicRsaKey.isEmpty()) {
+            // A public key is mandatory: without it the response cannot be authenticated.
+            if (publicRsaKey == null || publicRsaKey.isEmpty()) {
+                return HandshakeResult.failure(ValidationType.FAILED_CHALLENGE, "Public key required for handshake");
+            }
+
+            String tok = resp.optString("token", null);
+            TokenInfo tokInfo = null;
+            if (tok != null && !tok.isEmpty()) {
+                tokInfo = parseToken(tok);
+                if (tokInfo == null || !tokInfo.matches(licenseKey, scope, productSlug, hwid) || !nonce.equals(tokInfo.nonce)) {
+                    if (debug) System.out.println("[NxGate] Handshake token verification failed!");
+                    return HandshakeResult.failure(ValidationType.FAILED_CHALLENGE, "Token mismatch");
+                }
+                this.lastToken = tok;
+                this.lastTokenInfo = tokInfo;
+            } else if (requireToken) {
+                return HandshakeResult.failure(ValidationType.FAILED_CHALLENGE, "Server returned no signed token");
+            } else {
                 String signedNonce = resp.optString("signedNonce", null);
                 if (signedNonce == null || !verifyChallenge(nonce, signedNonce)) {
                     if (debug) System.out.println("[NxGate] Handshake signed nonce verification failed!");
@@ -313,7 +362,7 @@ public class NxGate {
             String expiresAt = resp.optString("expiresAt", null);
             int graceHours = resp.optInt("gracePeriodHours", 48);
 
-            return new HandshakeResult(
+            HandshakeResult ok = new HandshakeResult(
                 true,
                 ValidationType.VALID,
                 resp.optString("message", "Handshake success"),
@@ -325,6 +374,8 @@ public class NxGate {
                 sessionToken,
                 false
             );
+            ok.setToken(tok);
+            return ok;
         } catch (IOException e) {
             if (debug) e.printStackTrace();
             return HandshakeResult.failure(ValidationType.CONNECTION_ERROR, e.getMessage());
@@ -341,14 +392,16 @@ public class NxGate {
                 https.connect();
                 java.security.cert.Certificate[] certs = https.getServerCertificates();
                 if (certs.length == 0) throw new IOException("no server certs");
-                byte[] sha = java.security.MessageDigest.getInstance("SHA-256").digest(certs[0].getEncoded());
-                String hex = toHex(sha);
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                String leafHex = toHex(md.digest(certs[0].getEncoded()));
+                String spkiHex = toHex(md.digest(certs[0].getPublicKey().getEncoded()));
                 boolean ok = false;
                 for (String pin : pinnedSha256) {
-                    if (pin.replace(":", "").equalsIgnoreCase(hex)) { ok = true; break; }
+                    String p = pin.replace(":", "");
+                    if (p.equalsIgnoreCase(spkiHex) || p.equalsIgnoreCase(leafHex)) { ok = true; break; }
                 }
                 if (!ok) {
-                    if (debug) System.out.println("[NxGate] TLS pin mismatch. Got " + hex);
+                    if (debug) System.out.println("[NxGate] TLS pin mismatch. SPKI=" + spkiHex + " leaf=" + leafHex);
                     con.disconnect();
                     throw new IOException("TLS pin mismatch");
                 }
@@ -363,6 +416,7 @@ public class NxGate {
         URL url = new URL(urlStr);
         HttpURLConnection con = (HttpURLConnection) url.openConnection();
         con.setRequestMethod("POST");
+        con.setInstanceFollowRedirects(false);
         con.setRequestProperty("User-Agent", LIB_VERSION);
         con.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         con.setRequestProperty("Accept", "application/json");
@@ -384,13 +438,26 @@ public class NxGate {
         }
 
         try (BufferedReader in = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = in.readLine()) != null) sb.append(line);
-            String body = sb.toString();
-            if (debug) System.out.println("[NxGate] Handshake Response (" + code + "): " + body);
-            return new JSONObject(body);
+            String body = readLimited(in);
+            if (debug) System.out.println("[NxGate] Handshake Response code: " + code);
+            try {
+                return new JSONObject(body);
+            } catch (org.json.JSONException je) {
+                if (code >= 400 && code < 500) return new JSONObject().put("status", "DENIED");
+                throw new IOException("Invalid JSON (HTTP " + code + ")");
+            }
         }
+    }
+
+    private static String readLimited(BufferedReader in) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        char[] buf = new char[2048];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            sb.append(buf, 0, n);
+            if (sb.length() > MAX_RESPONSE_BYTES) throw new IOException("Response too large");
+        }
+        return sb.toString();
     }
 
     public static byte[] fromHex(String hex) {
@@ -423,6 +490,7 @@ public class NxGate {
         if (useChallenges && challenge != null) {
             qs.append(qs.length() == 0 ? "?" : "&")
               .append("challenge=").append(URLEncoder.encode(challenge, StandardCharsets.UTF_8.name()));
+            qs.append("&hwid=").append(URLEncoder.encode(HWIDProvider.getHWID(), StandardCharsets.UTF_8.name()));
         }
         return validationServer + "/license/" + userId + "/" + licenseKey + "/verify" + qs;
     }
@@ -431,32 +499,12 @@ public class NxGate {
         URL url = new URL(urlStr);
         HttpURLConnection con = (HttpURLConnection) url.openConnection();
         con.setRequestMethod("GET");
+        con.setInstanceFollowRedirects(false);
         con.setRequestProperty("User-Agent", LIB_VERSION);
         con.setConnectTimeout(connectTimeoutMs);
         con.setReadTimeout(readTimeoutMs);
 
-        if (pinnedSha256 != null && !pinnedSha256.isEmpty() && con instanceof javax.net.ssl.HttpsURLConnection) {
-            try {
-                javax.net.ssl.HttpsURLConnection https = (javax.net.ssl.HttpsURLConnection) con;
-                https.connect();
-                java.security.cert.Certificate[] certs = https.getServerCertificates();
-                if (certs.length == 0) throw new IOException("no server certs");
-                byte[] sha = java.security.MessageDigest.getInstance("SHA-256").digest(certs[0].getEncoded());
-                String hex = toHex(sha);
-                boolean ok = false;
-                for (String pin : pinnedSha256) {
-                    if (pin.replace(":", "").equalsIgnoreCase(hex)) { ok = true; break; }
-                }
-                if (!ok) {
-                    if (debug) System.out.println("[NxGate] TLS pin mismatch. Got " + hex);
-                    con.disconnect();
-                    throw new IOException("TLS pin mismatch");
-                }
-            } catch (java.security.GeneralSecurityException gse) {
-                con.disconnect();
-                throw new IOException(gse);
-            }
-        }
+        applyTlsPinningIfNeeded(con);
 
         int responseCode = con.getResponseCode();
         if (debug) {
@@ -464,35 +512,102 @@ public class NxGate {
             System.out.println("[NxGate] Response Code : " + responseCode);
         }
 
-        try (BufferedReader in = new BufferedReader(new InputStreamReader(con.getInputStream()))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = in.readLine()) != null) sb.append(line);
-            String body = sb.toString();
-            if (debug) System.out.println("[NxGate] Response: " + body);
-            return new JSONObject(body);
+        if (responseCode >= 500) throw new IOException("HTTP " + responseCode);
+        java.io.InputStream is = responseCode < 400 ? con.getInputStream() : con.getErrorStream();
+        if (is == null) {
+            if (responseCode >= 400) return new JSONObject().put("status", "DENIED");
+            throw new IOException("Empty response");
         }
+
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            String body = readLimited(in);
+            if (debug) System.out.println("[NxGate] Response code: " + responseCode);
+            try {
+                return new JSONObject(body);
+            } catch (org.json.JSONException je) {
+                if (responseCode >= 400) return new JSONObject().put("status", "DENIED");
+                throw new IOException("Invalid JSON (HTTP " + responseCode + ")");
+            }
+        }
+    }
+
+    private PublicKey getPublicKey() throws Exception {
+        PublicKey k = parsedPublicKey;
+        if (k != null) return k;
+        String base64PublicKey = this.publicRsaKey
+                .replace("-----BEGIN PUBLIC KEY-----", "").replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s+", "");
+        byte[] publicKeyBytes = Base64.getDecoder().decode(base64PublicKey);
+        k = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(publicKeyBytes));
+        parsedPublicKey = k;
+        return k;
     }
 
     private boolean verifyChallenge(String challenge, String signedChallengeBase64) {
         try {
-            String pemHeader = "-----BEGIN PUBLIC KEY-----";
-            String pemFooter = "-----END PUBLIC KEY-----";
-            String base64PublicKey = this.publicRsaKey
-                    .replace(pemHeader, "").replace(pemFooter, "").replaceAll("\\s+", "");
-            byte[] publicKeyBytes = Base64.getDecoder().decode(base64PublicKey);
-            X509EncodedKeySpec keySpec = new X509EncodedKeySpec(publicKeyBytes);
-            KeyFactory keyFactory = KeyFactory.getInstance("RSA");
-            PublicKey publicKey = keyFactory.generatePublic(keySpec);
-
             byte[] signatureBytes = Base64.getDecoder().decode(signedChallengeBase64);
             Signature signature = Signature.getInstance("SHA256withRSA");
-            signature.initVerify(publicKey);
+            signature.initVerify(getPublicKey());
             signature.update(challenge.getBytes(StandardCharsets.UTF_8));
             return signature.verify(signatureBytes);
         } catch (Exception e) {
             if (debug) e.printStackTrace();
             return false;
+        }
+    }
+
+    /**
+     * Verify a server-issued token ("base64url(claims).base64(signature)") with the public key.
+     * Returns the claims, or null if the signature is invalid or the token is malformed.
+     * Does NOT check expiry; use {@link TokenInfo#isFresh(long, long)}.
+     */
+    public TokenInfo parseToken(String token) {
+        try {
+            if (token == null || publicRsaKey == null || publicRsaKey.isEmpty()) return null;
+            int dot = token.indexOf('.');
+            if (dot <= 0 || dot != token.lastIndexOf('.')) return null;
+            String body = token.substring(0, dot);
+            byte[] sig = Base64.getDecoder().decode(token.substring(dot + 1));
+            Signature s = Signature.getInstance("SHA256withRSA");
+            s.initVerify(getPublicKey());
+            s.update(body.getBytes(StandardCharsets.US_ASCII));
+            if (!s.verify(sig)) return null;
+            JSONObject c = new JSONObject(new String(Base64.getUrlDecoder().decode(body), StandardCharsets.UTF_8));
+            if (c.optInt("v", 0) != 1 || !"VALID".equals(c.optString("res", ""))) return null;
+            return new TokenInfo(c.optString("lic", null), c.optString("scope", null), c.optString("prod", null),
+                    c.optString("hwid", null), c.optString("nonce", null), c.optLong("iat", 0L), c.optLong("exp", 0L));
+        } catch (Exception e) {
+            if (debug) e.printStackTrace();
+            return null;
+        }
+    }
+
+    /** Claims of a signed token. */
+    public static final class TokenInfo {
+        public final String license, scope, product, hwid, nonce;
+        public final long issuedAt, expiresAt;
+
+        TokenInfo(String license, String scope, String product, String hwid, String nonce, long iat, long exp) {
+            this.license = license; this.scope = nullIfJsonNull(scope); this.product = nullIfJsonNull(product);
+            this.hwid = nullIfJsonNull(hwid); this.nonce = nonce; this.issuedAt = iat; this.expiresAt = exp;
+        }
+
+        private static String nullIfJsonNull(String v) { return (v == null || "null".equals(v)) ? null : v; }
+
+        /** True if the token belongs to this license/scope/product/hardware. */
+        public boolean matches(String licenseKey, String reqScope, String reqProduct, String hw) {
+            if (license == null || !license.equals(licenseKey)) return false;
+            if (reqScope != null && !reqScope.equals(scope)) return false;
+            if (reqProduct != null && !reqProduct.equals(product)) return false;
+            return hwid == null || hwid.equals(hw);
+        }
+
+        /**
+         * Not expired, not older than maxAgeMs, and not issued in the future
+         * (client clock rolled back before issue time, 5 min skew allowed).
+         */
+        public boolean isFresh(long nowMs, long maxAgeMs) {
+            return nowMs < expiresAt && nowMs - issuedAt < maxAgeMs && nowMs >= issuedAt - 5 * 60 * 1000L;
         }
     }
 
@@ -506,7 +621,8 @@ public class NxGate {
 
         VALID(true), NOT_FOUND, NOT_ACTIVE, EXPIRED, LICENSE_SCOPE_FAILED,
         IP_LIMIT_EXCEEDED, RATE_LIMIT_EXCEEDED, PRODUCT_MISMATCH,
-        FAILED_CHALLENGE, SERVER_ERROR, CONNECTION_ERROR;
+        FAILED_CHALLENGE, CHALLENGE_EXPIRED, BLACKLISTED, DENIED,
+        SERVER_ERROR, CONNECTION_ERROR;
 
         private final boolean valid;
 
@@ -514,5 +630,20 @@ public class NxGate {
         ValidationType() { this(false); }
 
         public boolean isValid() { return valid; }
+    }
+
+    /**
+     * Map a server status string to an enum value without throwing.
+     * Unknown strings become SERVER_ERROR (transient), never a crash.
+     */
+    static ValidationType parseStatus(String s) {
+        if (s == null) return ValidationType.SERVER_ERROR;
+        switch (s) {
+            case "RATE_LIMITED": return ValidationType.RATE_LIMIT_EXCEEDED;
+            case "IP_LIMIT_REACHED": return ValidationType.IP_LIMIT_EXCEEDED;
+            default:
+                try { return ValidationType.valueOf(s); }
+                catch (IllegalArgumentException e) { return ValidationType.SERVER_ERROR; }
+        }
     }
 }

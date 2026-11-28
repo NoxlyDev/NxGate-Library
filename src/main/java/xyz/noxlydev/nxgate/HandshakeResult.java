@@ -17,6 +17,7 @@ public final class HandshakeResult {
     private final byte[] iv;
     private final String sessionToken;
     private final boolean grace;
+    private String token;
 
     public HandshakeResult(
             boolean valid,
@@ -79,6 +80,14 @@ public final class HandshakeResult {
 
     public String getSessionToken() {
         return sessionToken;
+    }
+
+    public String getToken() {
+        return token;
+    }
+
+    void setToken(String token) {
+        this.token = token;
     }
 
     public boolean isGrace() {

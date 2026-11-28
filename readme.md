@@ -33,7 +33,7 @@ Tambahkan repository dan dependency:
 <dependency>
     <groupId>xyz.noxlydev.nxgate</groupId>
     <artifactId>nxgate</artifactId>
-    <version>1.0.10</version>
+    <version>1.2.0</version>
 </dependency>
 ```
 
@@ -121,6 +121,8 @@ gate.startHeartbeat(() -> licenseKey);
 gate.shutdown();
 ```
 
+Catatan v1.2.0: `HardenedNxGate` default `requireToken(true)` dan butuh server NxGate yang sudah menerbitkan signed token. Selama server belum di-update, pakai `.requireToken(false)`. Untuk menghindari freeze main thread, pakai `gate.verifyAsync(licenseKey, ok -> ...)` dan bukan `verifyBlocking`.
+
 ## Hasil Validasi (`NxGate.ValidationType`)
 
 | Value | Keterangan |
@@ -134,6 +136,9 @@ gate.shutdown();
 | `RATE_LIMIT_EXCEEDED` | Melebihi rate limit |
 | `PRODUCT_MISMATCH` | Lisensi tidak terdaftar untuk product ini |
 | `FAILED_CHALLENGE` | Signature challenge tidak valid |
+| `CHALLENGE_EXPIRED` | Selisih jam client/server lebih dari 5 menit |
+| `BLACKLISTED` | IP diblokir |
+| `DENIED` | Ditolak server (403/429 tanpa status yang dikenal) |
 | `SERVER_ERROR` | Error di sisi server |
 | `CONNECTION_ERROR` | Tidak bisa menghubungi server |
 

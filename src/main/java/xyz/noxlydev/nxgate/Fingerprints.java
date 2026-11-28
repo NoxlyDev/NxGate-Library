@@ -27,20 +27,7 @@ public final class Fingerprints {
         String m = cachedMachine;
         if (m != null) return m;
         try {
-            StringBuilder sb = new StringBuilder();
-            sb.append(System.getProperty("os.name", "")).append('|');
-            sb.append(System.getProperty("os.arch", "")).append('|');
-            try { sb.append(java.net.InetAddress.getLocalHost().getHostName()).append('|'); } catch (Exception ignored) {}
-            try {
-                Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
-                while (nics != null && nics.hasMoreElements()) {
-                    NetworkInterface ni = nics.nextElement();
-                    if (ni.isLoopback() || ni.isVirtual() || !ni.isUp()) continue;
-                    byte[] mac = ni.getHardwareAddress();
-                    if (mac != null && mac.length > 0) { sb.append(NxGate.toHex(mac)); break; }
-                }
-            } catch (Exception ignored) {}
-            m = NxGate.toHex(sha256(sb.toString().getBytes("UTF-8"))).substring(0, 32);
+            m = HWIDProvider.getHWID().substring(0, 32);
         } catch (Exception e) {
             m = "unknown";
         }

@@ -1,7 +1,5 @@
 package xyz.noxlydev.nxgate;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -17,17 +15,16 @@ import java.util.logging.Logger;
  * High-level wrapper around {@link NxGate} that adds:
  *
  *   1. Automatic retry with exponential backoff (configurable).
- *   2. HMAC-signed offline cache file, bound to machine + jar fingerprint.
- *      Plugin keeps running for {@code gracePeriodMs} after a successful verify
- *      even if the NxGate API becomes unreachable.
+ *   2. Offline cache holding a server-signed token (RSA, verified with the public key),
+ *      bound to license + hardware. It cannot be forged or extended locally.
+ *      Plugin keeps running until the token expires or {@code gracePeriodMs} after the
+ *      last successful verify, even if the NxGate API becomes unreachable.
  *   3. Background heartbeat that re-verifies periodically. If the server
  *      returns a definitive negative answer (EXPIRED / NOT_ACTIVE / NOT_FOUND
  *      / LICENSE_SCOPE_FAILED), the {@code onInvalid} callback fires so the
  *      plugin can disable itself in real time.
  *   4. Tamper resistance:
- *      - cache HMAC keyed with userId + scope + machineFp + jarFp,
- *        so cache can't be moved across machines or used with a re-packaged JAR.
- *      - constant-time comparison (timing attack resistant).
+ *      - cache is a signed token: moving it to another machine or license fails.
  *      - jar fingerprint sent as request metadata for server-side detection.
  *
  * Thread-safe. Designed for "fail-closed-after-grace" semantics — i.e. the
@@ -69,6 +66,8 @@ public class HardenedNxGate {
     private final long heartbeatMs;
     private final int retries;
     private final long backoffMs;
+    private final int timeoutMs;
+    private final boolean requireToken;
     private final Logger logger;
     private final Consumer<String> onRevoked;
     private final java.util.List<String> tlsPins;
@@ -91,6 +90,9 @@ public class HardenedNxGate {
         this.heartbeatMs = b.heartbeatMs;
         this.retries = b.retries;
         this.backoffMs = b.backoffMs;
+        this.timeoutMs = b.timeoutMs;
+        this.requireToken = b.requireToken;
+        HWIDProvider.setDataDir(b.cacheDir);
         this.logger = b.logger != null ? b.logger : Logger.getLogger("NxGate");
         this.onRevoked = b.onRevoked;
         this.tlsPins = b.tlsPins;
@@ -118,33 +120,46 @@ public class HardenedNxGate {
         lastResult = result;
 
         if (result == NxGate.ValidationType.VALID) {
-            writeCache(System.currentTimeMillis());
+            if (gate.getLastToken() != null) atomicWrite(cacheFile, gate.getLastToken());
             licenseValid = true;
             logger.info("[NxGate] License is VALID. Verified online.");
             return true;
         }
 
         if (result == NxGate.ValidationType.CONNECTION_ERROR || result == NxGate.ValidationType.SERVER_ERROR) {
-            Long lastValidAt = readCache();
-            if (lastValidAt != null) {
-                long age = System.currentTimeMillis() - lastValidAt;
-                if (age < gracePeriodMs) {
-                    long remH = (gracePeriodMs - age) / TimeUnit.HOURS.toMillis(1);
-                    logger.warning("[NxGate] " + result + " — running in offline grace period (~" + remH + "h remaining).");
-                    licenseValid = true;
-                    return true;
-                }
-                logger.severe("[NxGate] Offline grace expired. Online re-verification required.");
-            } else {
-                logger.severe("[NxGate] No valid offline cache. Cannot start.");
+            NxGate.TokenInfo cached = readCachedToken(licenseKey);
+            if (cached != null) {
+                long remH = remainingMs(cached) / TimeUnit.HOURS.toMillis(1);
+                logger.warning("[NxGate] " + result + " — running in offline grace period (~" + remH + "h remaining).");
+                licenseValid = true;
+                return true;
             }
+            logger.severe("[NxGate] No valid offline token (missing or expired). Online verification required.");
         } else {
             logger.severe("[NxGate] License INVALID: " + result);
+            if (result == NxGate.ValidationType.CHALLENGE_EXPIRED) {
+                logger.severe("[NxGate] Server/client clock differs by more than 5 minutes - check the system time.");
+            }
             invalidateCache();
         }
 
         licenseValid = false;
         return false;
+    }
+
+    /**
+     * Same as {@link #verifyBlocking} but runs off the calling thread, so the
+     * server main thread never waits on network/retry. Callback runs on the worker thread.
+     */
+    public void verifyAsync(String licenseKey, Consumer<Boolean> callback) {
+        Thread t = new Thread(() -> {
+            boolean ok = false;
+            try { ok = verifyBlocking(licenseKey); }
+            catch (Throwable e) { logger.warning("[NxGate] verifyAsync error: " + e.getMessage()); }
+            if (callback != null) callback.accept(ok);
+        }, "NxGate-Verify");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
@@ -172,7 +187,7 @@ public class HardenedNxGate {
         }
 
         if (result.getStatus() == NxGate.ValidationType.CONNECTION_ERROR || result.getStatus() == NxGate.ValidationType.SERVER_ERROR) {
-            HandshakeResult cached = readHwidCache();
+            HandshakeResult cached = readHwidCache(licenseKey);
             if (cached != null) {
                 logger.warning("[NxGate] " + result.getStatus() + " — running handshake in offline grace period.");
                 licenseValid = true;
@@ -201,17 +216,22 @@ public class HardenedNxGate {
             try {
                 NxGate gate = buildGate();
 
-                NxGate.ValidationType r = gate.verify(licenseKeySupplier.get(), scope, null, productSlug);
+                String key = licenseKeySupplier.get();
+                NxGate.ValidationType r = gate.verify(key, scope, null, productSlug);
                 lastResult = r;
                 if (r == NxGate.ValidationType.VALID) {
-                    writeCache(System.currentTimeMillis());
+                    if (gate.getLastToken() != null) atomicWrite(cacheFile, gate.getLastToken());
                     licenseValid = true;
                 } else if (r != NxGate.ValidationType.CONNECTION_ERROR && r != NxGate.ValidationType.SERVER_ERROR) {
                     licenseValid = false;
                     invalidateCache();
                     if (onRevoked != null) onRevoked.accept(r.toString());
+                } else if (readCachedToken(key) == null) {
+                    // transient error AND offline grace is over: fail closed.
+                    licenseValid = false;
+                    logger.severe("[NxGate] Offline grace expired during heartbeat.");
+                    if (onRevoked != null) onRevoked.accept("OFFLINE_GRACE_EXPIRED");
                 }
-                // transient errors: keep current state and rely on cache.
             } catch (Throwable t) {
                 logger.warning("[NxGate] Heartbeat error: " + t.getMessage());
             }
@@ -222,58 +242,72 @@ public class HardenedNxGate {
         if (heartbeat != null) { heartbeat.shutdownNow(); heartbeat = null; }
     }
 
-    // ---- HMAC-signed, machine-bound cache ----
+    // ---- Signed-token cache ----
 
     private NxGate buildGate() {
         NxGate g = new NxGate(userId, publicKey)
                 .setValidationServer(serverUrl)
                 .withRetry(retries, backoffMs)
+                .withTimeout(timeoutMs, timeoutMs)
+                .requireToken(requireToken)
                 .withMetadataAugmentation(true);
         if (tlsPins != null && !tlsPins.isEmpty()) g.withTlsPinning(tlsPins);
         if (debug) g.debug();
         return g;
     }
 
-    private void writeCache(long timestamp) {
-        try {
-            String fp = Fingerprints.machine();
-            String jar = Fingerprints.callerJar();
-            String payload = timestamp + "|" + fp + "|" + jar;
-            String mac = hmacHex(payload);
-            String content = payload + "|" + mac;
-            cacheFile.getParentFile().mkdirs();
-            Files.write(cacheFile.toPath(), content.getBytes(StandardCharsets.UTF_8),
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        } catch (Exception ignored) {}
+    /** Returns the cached token's claims if signature, binding and freshness all check out. */
+    private NxGate.TokenInfo checkToken(String token, String licenseKey, String why) {
+        NxGate.TokenInfo info = buildGate().parseToken(token);
+        if (info == null) {
+            logger.warning("[NxGate] " + why + ": invalid signature - ignoring.");
+            return null;
+        }
+        if (!info.matches(licenseKey, scope, productSlug, HWIDProvider.getHWID())) {
+            logger.warning("[NxGate] " + why + ": belongs to another license/machine - ignoring.");
+            return null;
+        }
+        if (!info.isFresh(System.currentTimeMillis(), gracePeriodMs)) {
+            logger.warning("[NxGate] " + why + ": expired.");
+            return null;
+        }
+        return info;
     }
 
-    private Long readCache() {
+    private NxGate.TokenInfo readCachedToken(String licenseKey) {
         try {
-            if (!cacheFile.exists()) return null;
-            if (cacheFile.length() > 512) {
-                logger.warning("[NxGate] Cache file unexpectedly large — ignoring.");
+            if (licenseKey == null || !cacheFile.exists()) return null;
+            if (cacheFile.length() > 4096) {
+                logger.warning("[NxGate] Cache file unexpectedly large - ignoring.");
                 return null;
             }
-            String content = new String(Files.readAllBytes(cacheFile.toPath()), StandardCharsets.UTF_8).trim();
-            String[] p = content.split("\\|");
-            if (p.length != 4) return null;
-            long ts = Long.parseLong(p[0]);
-            String fp = p[1], jar = p[2], mac = p[3];
-            if (!Fingerprints.machine().equals(fp)) {
-                logger.warning("[NxGate] Cache machine fingerprint mismatch — ignoring.");
-                return null;
-            }
-            if (!Fingerprints.callerJar().equals(jar)) {
-                logger.warning("[NxGate] Cache jar fingerprint mismatch — ignoring.");
-                return null;
-            }
-            if (!constEq(hmacHex(ts + "|" + fp + "|" + jar), mac)) {
-                logger.warning("[NxGate] Cache HMAC invalid — tampering suspected.");
-                return null;
-            }
-            return ts;
+            String token = new String(Files.readAllBytes(cacheFile.toPath()), StandardCharsets.UTF_8).trim();
+            return checkToken(token, licenseKey, "Offline token");
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private long remainingMs(NxGate.TokenInfo t) {
+        long now = System.currentTimeMillis();
+        return Math.max(0L, Math.min(t.expiresAt - now, t.issuedAt + gracePeriodMs - now));
+    }
+
+    private void atomicWrite(File target, String content) {
+        try {
+            File dir = target.getAbsoluteFile().getParentFile();
+            if (dir != null) dir.mkdirs();
+            File tmp = new File(dir, target.getName() + ".tmp");
+            Files.write(tmp.toPath(), content.getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(tmp.toPath(), target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            logger.warning("[NxGate] Could not write cache: " + e.getMessage());
         }
     }
 
@@ -281,70 +315,42 @@ public class HardenedNxGate {
         try { if (cacheFile.exists()) cacheFile.delete(); } catch (Exception ignored) {}
     }
 
+    // Handshake cache: signed token + key material. Validity is decided by the token
+    // (signed, hardware-bound, expiring), so editing timestamps in the file gains nothing.
     private void writeHwidCache(HandshakeResult res) {
-        if (res.getRealAesKey() == null || res.getIv() == null) return;
-        try {
-            long ts = System.currentTimeMillis();
-            String hwid = HWIDProvider.getHWID();
-            String jar = Fingerprints.callerJar();
-            String keyHex = NxGate.toHex(res.getRealAesKey());
-            String ivHex = NxGate.toHex(res.getIv());
-            String sessionToken = res.getSessionToken() != null ? res.getSessionToken() : "";
-            String payload = ts + "|" + hwid + "|" + jar + "|" + keyHex + "|" + ivHex + "|" + sessionToken;
-            String mac = hmacHwidHex(payload);
-            String content = payload + "|" + mac;
-            hwidCacheFile.getParentFile().mkdirs();
-            Files.write(hwidCacheFile.toPath(), content.getBytes(StandardCharsets.UTF_8),
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        } catch (Exception ignored) {}
+        if (res.getRealAesKey() == null || res.getIv() == null || res.getToken() == null) return;
+        String sessionToken = res.getSessionToken() != null ? res.getSessionToken() : "";
+        atomicWrite(hwidCacheFile, res.getToken() + "|" + NxGate.toHex(res.getRealAesKey()) + "|"
+                + NxGate.toHex(res.getIv()) + "|" + sessionToken);
     }
 
-    private HandshakeResult readHwidCache() {
+    private HandshakeResult readHwidCache(String licenseKey) {
         try {
             if (!hwidCacheFile.exists()) return null;
-            if (hwidCacheFile.length() > 2048) {
-                logger.warning("[NxGate] HWID cache file unexpectedly large — ignoring.");
+            if (hwidCacheFile.length() > 8192) {
+                logger.warning("[NxGate] HWID cache file unexpectedly large - ignoring.");
                 return null;
             }
             String content = new String(Files.readAllBytes(hwidCacheFile.toPath()), StandardCharsets.UTF_8).trim();
-            String[] p = content.split("\\|");
-            if (p.length != 7) return null;
-            long ts = Long.parseLong(p[0]);
-            String hwid = p[1], jar = p[2], keyHex = p[3], ivHex = p[4], sessionToken = p[5], mac = p[6];
+            String[] p = content.split("\\|", -1);
+            if (p.length != 4) return null;
+            NxGate.TokenInfo info = checkToken(p[0], licenseKey, "HWID token");
+            if (info == null) return null;
 
-            if (!HWIDProvider.getHWID().equals(hwid)) {
-                logger.warning("[NxGate] HWID cache machine ID mismatch — ignoring.");
-                return null;
-            }
-            if (!Fingerprints.callerJar().equals(jar)) {
-                logger.warning("[NxGate] HWID cache jar mismatch — ignoring.");
-                return null;
-            }
-            String expectedPayload = ts + "|" + hwid + "|" + jar + "|" + keyHex + "|" + ivHex + "|" + sessionToken;
-            if (!constEq(hmacHwidHex(expectedPayload), mac)) {
-                logger.warning("[NxGate] HWID cache HMAC invalid — tampering suspected.");
-                return null;
-            }
-            long age = System.currentTimeMillis() - ts;
-            if (age >= gracePeriodMs) {
-                logger.severe("[NxGate] HWID cache expired.");
-                return null;
-            }
-
-            byte[] realKey = NxGate.fromHex(keyHex);
-            byte[] iv = NxGate.fromHex(ivHex);
-            return new HandshakeResult(
+            HandshakeResult r = new HandshakeResult(
                 true,
                 NxGate.ValidationType.VALID,
                 "Loaded from valid offline HWID cache",
                 null,
                 null,
-                (int) TimeUnit.MILLISECONDS.toHours(gracePeriodMs - age),
-                realKey,
-                iv,
-                sessionToken,
+                (int) TimeUnit.MILLISECONDS.toHours(remainingMs(info)),
+                NxGate.fromHex(p[1]),
+                NxGate.fromHex(p[2]),
+                p[3],
                 true
             );
+            r.setToken(p[0]);
+            return r;
         } catch (Exception e) {
             return null;
         }
@@ -352,29 +358,6 @@ public class HardenedNxGate {
 
     private void invalidateHwidCache() {
         try { if (hwidCacheFile.exists()) hwidCacheFile.delete(); } catch (Exception ignored) {}
-    }
-
-    private String hmacHwidHex(String data) throws Exception {
-        String secret = userId + "|" + scope + "|" + (productSlug != null ? productSlug : "") + "|" + HWIDProvider.getHWID() + "|" + Fingerprints.callerJar() + "|nxgate-hwid-cache-v2";
-        byte[] key = Fingerprints.sha256(secret.getBytes(StandardCharsets.UTF_8));
-        Mac m = Mac.getInstance("HmacSHA256");
-        m.init(new SecretKeySpec(key, "HmacSHA256"));
-        return NxGate.toHex(m.doFinal(data.getBytes(StandardCharsets.UTF_8)));
-    }
-
-    private String hmacHex(String data) throws Exception {
-        String secret = userId + "|" + scope + "|" + (productSlug != null ? productSlug : "") + "|" + Fingerprints.machine() + "|" + Fingerprints.callerJar() + "|nxgate-cache-v1";
-        byte[] key = Fingerprints.sha256(secret.getBytes(StandardCharsets.UTF_8));
-        Mac m = Mac.getInstance("HmacSHA256");
-        m.init(new SecretKeySpec(key, "HmacSHA256"));
-        return NxGate.toHex(m.doFinal(data.getBytes(StandardCharsets.UTF_8)));
-    }
-
-    private static boolean constEq(String a, String b) {
-        if (a == null || b == null || a.length() != b.length()) return false;
-        int diff = 0;
-        for (int i = 0; i < a.length(); i++) diff |= a.charAt(i) ^ b.charAt(i);
-        return diff == 0;
     }
 
     // ---- Builder ----
@@ -390,6 +373,8 @@ public class HardenedNxGate {
         private long heartbeatMs = TimeUnit.HOURS.toMillis(6);
         private int retries = 3;
         private long backoffMs = 1000L;
+        private int timeoutMs = 5000;
+        private boolean requireToken = true;
         private Logger logger;
         private Consumer<String> onRevoked;
         private java.util.List<String> tlsPins;
@@ -404,6 +389,9 @@ public class HardenedNxGate {
         public Builder gracePeriod(long amt, TimeUnit unit) { this.gracePeriodMs = unit.toMillis(amt); return this; }
         public Builder heartbeat(long amt, TimeUnit unit) { this.heartbeatMs = unit.toMillis(amt); return this; }
         public Builder retry(int attempts, long backoffMs) { this.retries = attempts; this.backoffMs = backoffMs; return this; }
+        public Builder timeout(int ms) { this.timeoutMs = ms; return this; }
+        /** Default true. Set false only while the server does not issue signed tokens yet. */
+        public Builder requireToken(boolean v) { this.requireToken = v; return this; }
         public Builder logger(Logger v) { this.logger = v; return this; }
         public Builder onRevoked(Consumer<String> v) { this.onRevoked = v; return this; }
         public Builder tlsPins(java.util.List<String> v) { this.tlsPins = v; return this; }
