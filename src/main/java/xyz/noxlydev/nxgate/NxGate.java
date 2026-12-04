@@ -49,6 +49,9 @@ public class NxGate {
     private int readTimeoutMs = 10000;
     private boolean augmentMetadata = false;
     private boolean requireToken = false;
+    private boolean proto2 = true;
+    private boolean requireProto2 = false;
+    private String contentVersion = null;
     private java.util.List<String> pinnedSha256 = null;
     private volatile PublicKey parsedPublicKey;
     private volatile String lastToken;
@@ -75,6 +78,15 @@ public class NxGate {
      * Reject servers that do not return a signed token (blocks downgrade to the
      * legacy nonce-only signature, which can be relayed by a fake server).
      */
+    /** Announce protocol v2 (default true). Set false to talk the legacy protocol only. */
+    public NxGate proto2(boolean enable) { this.proto2 = enable; return this; }
+
+    /** Refuse legacy handshake answers (default false: an older backend without v2 still works). */
+    public NxGate requireProto2(boolean enable) { this.requireProto2 = enable; return this; }
+
+    /** Ask the backend for the content key of this plugin version during the handshake. */
+    public NxGate contentVersion(String version) { this.contentVersion = version; return this; }
+
     public NxGate requireToken(boolean enable) {
         this.requireToken = enable;
         return this;
@@ -262,12 +274,12 @@ public class NxGate {
         }
 
         String hwid = HWIDProvider.getHWID();
-        String nonce = System.currentTimeMillis() + ":" + java.util.UUID.randomUUID().toString();
-
         long backoff = initialBackoffMs;
         HandshakeResult last = HandshakeResult.failure(ValidationType.CONNECTION_ERROR, "Connection error");
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            // A fresh nonce (and ephemeral key) per attempt: a retry is never a replay.
+            String nonce = System.currentTimeMillis() + ":" + java.util.UUID.randomUUID().toString();
             last = handshakeOnce(licenseKey, productSlug, scope, hwid, nonce);
             if (last.getStatus() != ValidationType.CONNECTION_ERROR && last.getStatus() != ValidationType.SERVER_ERROR) {
                 return last;
@@ -294,6 +306,15 @@ public class NxGate {
             if (productSlug != null) body.put("productSlug", productSlug);
             if (scope != null) body.put("scope", scope);
             body.put("clientVersion", LIB_VERSION);
+            java.security.KeyPair v2Keys = null;
+            byte[] clientPubDer = null;
+            if (proto2) {
+                v2Keys = ProtocolV2.newClientKeys();
+                clientPubDer = v2Keys.getPublic().getEncoded();
+                body.put("proto", 2);
+                body.put("clientPub", Base64.getEncoder().encodeToString(clientPubDer));
+                if (contentVersion != null) body.put("contentVersion", contentVersion);
+            }
 
             JSONObject meta = new JSONObject();
             meta.put("os", System.getProperty("os.name"));
@@ -337,7 +358,45 @@ public class NxGate {
                 }
             }
 
-            // Unmask crypto payload
+            JSONObject sess = resp.optJSONObject("session");
+            if (proto2 && sess == null && ((tokInfo != null && tokInfo.proto >= 2) || requireProto2)) {
+                // The signed token (or strict mode) says v2 was negotiated: never fall back to legacy.
+                return HandshakeResult.failure(ValidationType.FAILED_CHALLENGE, "Protocol downgrade rejected");
+            }
+            if (proto2 && sess != null) {
+                if (tokInfo == null) {
+                    return HandshakeResult.failure(ValidationType.FAILED_CHALLENGE, "Signed token required for protocol v2");
+                }
+                byte[] serverPubDer = Base64.getDecoder().decode(sess.getString("serverPub"));
+                byte[] salt = Base64.getDecoder().decode(sess.getString("salt"));
+                // The token is signed by the provider key: it authenticates both ephemeral keys.
+                if (tokInfo.proto < 2
+                        || !ProtocolV2.sha256Hex16(clientPubDer).equals(tokInfo.cpk)
+                        || !ProtocolV2.sha256Hex16(serverPubDer).equals(tokInfo.spk)) {
+                    return HandshakeResult.failure(ValidationType.FAILED_CHALLENGE, "Session key binding mismatch");
+                }
+                byte[] info = ProtocolV2.info(licenseKey, hwid, nonce);
+                byte[] sessionKey = ProtocolV2.sessionKey(v2Keys.getPrivate(), serverPubDer, salt, info);
+                byte[] realKey = ProtocolV2.expand(sessionKey, "nxgate-v2|realkey".getBytes(StandardCharsets.US_ASCII), 16);
+                byte[] ivBytes = ProtocolV2.expand(sessionKey, "nxgate-v2|iv".getBytes(StandardCharsets.US_ASCII), 16);
+                HandshakeResult v2 = new HandshakeResult(
+                        true, ValidationType.VALID, resp.optString("message", "Handshake success"),
+                        resp.optString("signedNonce", null), resp.optString("expiresAt", null),
+                        resp.optInt("gracePeriodHours", 48), realKey, ivBytes,
+                        sess.optString("sessionToken", ""), false);
+                v2.setToken(tok);
+                JSONObject content = resp.optJSONObject("content");
+                if (content != null && contentVersion != null) {
+                    byte[] ck = ProtocolV2.unwrap(sessionKey, info,
+                            Base64.getDecoder().decode(content.getString("wrappedKey")), 0);
+                    v2.setContent(ck, content.optString("version", contentVersion), content.optString("watermark", null));
+                    java.util.Arrays.fill(ck, (byte) 0);
+                }
+                java.util.Arrays.fill(sessionKey, (byte) 0);
+                return v2;
+            }
+
+            // Unmask crypto payload (legacy protocol)
             JSONObject crypto = resp.optJSONObject("cryptoPayload");
             if (crypto == null || !crypto.has("hwidMaskedKey") || !crypto.has("iv")) {
                 return HandshakeResult.failure(ValidationType.SERVER_ERROR, "Missing crypto payload");
@@ -582,8 +641,12 @@ public class NxGate {
             if (!s.verify(sig)) return null;
             JSONObject c = new JSONObject(new String(url.decode(parts[1]), StandardCharsets.UTF_8));
             if (c.optInt("v", 0) != 2 || !"VALID".equals(c.optString("res", ""))) return null;
-            return new TokenInfo(c.optString("lic", null), c.optString("scope", null), c.optString("prod", null),
+            TokenInfo ti = new TokenInfo(c.optString("lic", null), c.optString("scope", null), c.optString("prod", null),
                     c.optString("hwid", null), c.optString("nonce", null), c.optLong("iat", 0L), c.optLong("exp", 0L));
+            ti.proto = c.optInt("proto", 1);
+            ti.cpk = c.optString("cpk", null);
+            ti.spk = c.optString("spk", null);
+            return ti;
         } catch (Exception e) {
             if (debug) e.printStackTrace();
             return null;
@@ -594,6 +657,9 @@ public class NxGate {
     public static final class TokenInfo {
         public final String license, scope, product, hwid, nonce;
         public final long issuedAt, expiresAt;
+        /** Protocol level, and key-binding claims, present on v2 handshake tokens. */
+        public int proto;
+        public String cpk, spk;
 
         TokenInfo(String license, String scope, String product, String hwid, String nonce, long iat, long exp) {
             this.license = license; this.scope = nullIfJsonNull(scope); this.product = nullIfJsonNull(product);

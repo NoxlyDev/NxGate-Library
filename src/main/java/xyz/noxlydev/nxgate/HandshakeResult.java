@@ -18,6 +18,9 @@ public final class HandshakeResult {
     private final String sessionToken;
     private final boolean grace;
     private String token;
+    private byte[] contentKey;
+    private String contentVersion;
+    private String watermark;
 
     public HandshakeResult(
             boolean valid,
@@ -41,6 +44,23 @@ public final class HandshakeResult {
         this.sessionToken = sessionToken;
         this.grace = grace;
     }
+
+    /** Protocol v2: content key unwrapped with the session key (never persisted by the library). */
+    void setContent(byte[] key, String version, String watermark) {
+        this.contentKey = key != null ? Arrays.copyOf(key, key.length) : null;
+        this.contentVersion = version;
+        this.watermark = watermark;
+    }
+
+    /** Content key for {@link #getContentVersion()}, or {@code null} if none was delivered. */
+    public byte[] getContentKey() {
+        return contentKey != null ? Arrays.copyOf(contentKey, contentKey.length) : null;
+    }
+
+    public String getContentVersion() { return contentVersion; }
+
+    /** Per-license watermark to embed in decrypted resources so a leak can be traced. */
+    public String getWatermark() { return watermark; }
 
     public static HandshakeResult failure(NxGate.ValidationType status, String message) {
         return new HandshakeResult(false, status, message, null, null, 0, null, null, null, false);

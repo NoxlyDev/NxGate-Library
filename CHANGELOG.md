@@ -4,6 +4,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [1.2.0] — 2026-11-24
 
+### Added (Fase 3, unreleased)
+- Protocol v2 handshake (default on, `proto2(false)` for legacy only): per-attempt nonce and ephemeral EC P-256 key, ECDH + HKDF-SHA256 session key, verification that the signed token binds our `cpk` and the server `spk`, downgrade rejection. `HandshakeResult.getRealAesKey()/getIv()/getSessionToken()` stay populated (derived from the session key) so the NoxAeApi reflection contract holds.
+- `contentVersion(String)`: unwraps the content key (`getContentKey()`, `getContentVersion()`, `getWatermark()`); `SecureContent` decrypts `NXC1` blobs in memory and loads classes without temp files. Heap dumps of a running server still expose plaintext; see backend docs.
+- `requireProto2(boolean)` for strict mode after all backends are upgraded.
+- Fix: the handshake nonce is generated per retry attempt.
+
 Requires a NxGate backend that issues signed tokens (see backend changelog). With an older backend use `HardenedNxGate.Builder#requireToken(false)`.
 
 ### Token format (final, supersedes the earlier 1.2.0 draft)
