@@ -6,7 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Requires a NxGate backend that issues signed tokens (see backend changelog). With an older backend use `HardenedNxGate.Builder#requireToken(false)`.
 
+### Token format (final, supersedes the earlier 1.2.0 draft)
+- Tokens are `b64url(header).b64url(claims).b64url(signature)`; header `{"alg":"RS256","kid":"<id>","typ":"NXG"}`, claims `v:2`. The signature covers `header.claims`. Only `RS256` is accepted. Requires the matching backend (token v2); an older token-capable dev backend must be updated together.
+- Requests carry `X-NxGate-Client: nxgate/1.2.0` and `X-NxGate-Proto: 2`. With `proto: 2` the backend also enforces the 5-minute age of `timestamp-UUID` challenges.
+
+### Fixed
+- Handshake key unmasking used the raw HWID digest while the server masks with SHA-256 of the HWID string, so the recovered key was wrong. It now uses the server's rule (golden vector in `src/test/contract`).
+
 ### Added
+- Contract check for reflection-only plugins (`src/test/contract/ReflectionContractCheck.java`): every class, method and signature NoxAeApi uses must exist; passes on 1.0.10 and 1.2.0.
 - Signed-token verification: `NxGate#parseToken`, `NxGate.TokenInfo`, `NxGate#requireToken(boolean)`, `NxGate#getLastToken()`. Tokens are RSA-verified with the public key and bound to license, scope, product, hardware and nonce.
 - `HardenedNxGate.Builder#requireToken(boolean)` (default `true`) and `#timeout(int)` (default 5000 ms).
 - `HardenedNxGate#verifyAsync(licenseKey, callback)` to verify off the calling thread.

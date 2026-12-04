@@ -347,7 +347,7 @@ public class NxGate {
             String ivHex = crypto.getString("iv");
             String sessionToken = crypto.optString("sessionToken", "");
 
-            byte[] hwidDigest = HWIDProvider.getHWIDBytes();
+            byte[] hwidDigest = hwidMaskDigest(hwid);
             byte[] maskedBytes = fromHex(maskedHex);
             if (maskedBytes.length != 16) {
                 return HandshakeResult.failure(ValidationType.SERVER_ERROR, "Invalid masked key length");
@@ -418,6 +418,8 @@ public class NxGate {
         con.setRequestMethod("POST");
         con.setInstanceFollowRedirects(false);
         con.setRequestProperty("User-Agent", LIB_VERSION);
+        con.setRequestProperty("X-NxGate-Client", LIB_VERSION);
+        con.setRequestProperty("X-NxGate-Proto", "2");
         con.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         con.setRequestProperty("Accept", "application/json");
         con.setDoOutput(true);
@@ -501,6 +503,8 @@ public class NxGate {
         con.setRequestMethod("GET");
         con.setInstanceFollowRedirects(false);
         con.setRequestProperty("User-Agent", LIB_VERSION);
+        con.setRequestProperty("X-NxGate-Client", LIB_VERSION);
+        con.setRequestProperty("X-NxGate-Proto", "2");
         con.setConnectTimeout(connectTimeoutMs);
         con.setReadTimeout(readTimeoutMs);
 
@@ -557,23 +561,27 @@ public class NxGate {
     }
 
     /**
-     * Verify a server-issued token ("base64url(claims).base64(signature)") with the public key.
+     * Verify a server-issued v2 token ("b64url(header).b64url(claims).b64url(signature)", header
+     * {"alg":"RS256","kid":..,"typ":"NXG"}, signature over "header.claims") with the public key.
      * Returns the claims, or null if the signature is invalid or the token is malformed.
      * Does NOT check expiry; use {@link TokenInfo#isFresh(long, long)}.
      */
     public TokenInfo parseToken(String token) {
         try {
             if (token == null || publicRsaKey == null || publicRsaKey.isEmpty()) return null;
-            int dot = token.indexOf('.');
-            if (dot <= 0 || dot != token.lastIndexOf('.')) return null;
-            String body = token.substring(0, dot);
-            byte[] sig = Base64.getDecoder().decode(token.substring(dot + 1));
+            String[] parts = token.split("\\.", -1);
+            if (parts.length != 3 || parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) return null;
+            Base64.Decoder url = Base64.getUrlDecoder();
+            // Only RS256 is accepted: the token never chooses its own algorithm.
+            JSONObject header = new JSONObject(new String(url.decode(parts[0]), StandardCharsets.UTF_8));
+            if (!"RS256".equals(header.optString("alg", ""))) return null;
+            byte[] sig = url.decode(parts[2]);
             Signature s = Signature.getInstance("SHA256withRSA");
             s.initVerify(getPublicKey());
-            s.update(body.getBytes(StandardCharsets.US_ASCII));
+            s.update((parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII));
             if (!s.verify(sig)) return null;
-            JSONObject c = new JSONObject(new String(Base64.getUrlDecoder().decode(body), StandardCharsets.UTF_8));
-            if (c.optInt("v", 0) != 1 || !"VALID".equals(c.optString("res", ""))) return null;
+            JSONObject c = new JSONObject(new String(url.decode(parts[1]), StandardCharsets.UTF_8));
+            if (c.optInt("v", 0) != 2 || !"VALID".equals(c.optString("res", ""))) return null;
             return new TokenInfo(c.optString("lic", null), c.optString("scope", null), c.optString("prod", null),
                     c.optString("hwid", null), c.optString("nonce", null), c.optLong("iat", 0L), c.optLong("exp", 0L));
         } catch (Exception e) {
@@ -609,6 +617,14 @@ public class NxGate {
         public boolean isFresh(long nowMs, long maxAgeMs) {
             return nowMs < expiresAt && nowMs - issuedAt < maxAgeMs && nowMs >= issuedAt - 5 * 60 * 1000L;
         }
+    }
+
+    /**
+     * Digest the server XORs into the handshake key: SHA-256 over the UTF-8 bytes of the HWID
+     * string that was sent (not the raw digest the string was derived from).
+     */
+    static byte[] hwidMaskDigest(String hwid) throws java.security.NoSuchAlgorithmException {
+        return java.security.MessageDigest.getInstance("SHA-256").digest(hwid.getBytes(StandardCharsets.UTF_8));
     }
 
     static String toHex(byte[] b) {
