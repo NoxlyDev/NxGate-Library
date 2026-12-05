@@ -304,6 +304,10 @@ public class NxGate {
         return r;
     }
 
+    private static String hostOf(String url) {
+        try { return java.net.URI.create(url).getHost(); } catch (Exception e) { return "(server)"; }
+    }
+
     private static String maskKey(String k) {
         if (k == null || k.length() <= 8) return "****";
         return k.substring(0, 4) + "..." + k.substring(k.length() - 3);
@@ -311,7 +315,7 @@ public class NxGate {
 
     private HandshakeResult handshakeTraced(String licenseKey, String productSlug, String scope, String hwid, String nonce, java.util.List<String> tr) {
         try {
-            tr.add("1. Request: handshake for license " + maskKey(licenseKey) + ", product=" + productSlug + ", fresh nonce, hardware id (SHA-256 of machine identifiers, not raw hardware data)");
+            tr.add("1. Request: POST " + hostOf(validationServer) + "/license/<provider>/" + maskKey(licenseKey) + "/handshake, product=" + productSlug + ", fresh nonce, hardware id (SHA-256 of machine identifiers, not raw hardware data)");
             String urlStr = validationServer + "/license/" + userId + "/" + licenseKey + "/handshake";
             JSONObject body = new JSONObject();
             body.put("hwid", hwid);
