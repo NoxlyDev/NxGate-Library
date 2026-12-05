@@ -21,6 +21,8 @@ public final class HandshakeResult {
     private byte[] contentKey;
     private String contentVersion;
     private String watermark;
+    private int protocol = 1;
+    private java.util.List<String> trace = java.util.Collections.emptyList();
 
     public HandshakeResult(
             boolean valid,
@@ -51,6 +53,19 @@ public final class HandshakeResult {
         this.contentVersion = version;
         this.watermark = watermark;
     }
+
+    void setProtocol(int p) { this.protocol = p; }
+
+    void setTrace(java.util.List<String> t) { this.trace = java.util.Collections.unmodifiableList(new java.util.ArrayList<String>(t)); }
+
+    /** Protocol level that was actually used for this handshake (1 = legacy, 2 = ECDH session key). */
+    public int getProtocol() { return protocol; }
+
+    /**
+     * Human-readable steps the library really performed (no secrets: no keys, IVs or tokens),
+     * for logging. Empty when the result did not come from a handshake.
+     */
+    public java.util.List<String> getTrace() { return trace; }
 
     /** Content key for {@link #getContentVersion()}, or {@code null} if none was delivered. */
     public byte[] getContentKey() {
