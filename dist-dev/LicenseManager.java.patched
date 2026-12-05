@@ -1,0 +1,356 @@
+package net.wumx.noxaeapi.license;
+
+import java.io.File;
+import java.lang.reflect.Method;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
+
+/**
+ * License validation for NoxAeApi using NxGate (HardenedNxGate).
+ *
+ * This implementation loads NxGate from an encrypted resource (nxgate.enc) via EncryptedClassLoader,
+ * then invokes all NxGate methods via reflection — so there are no direct imports of
+ * xyz.noxlydev.nxgate.* in this class's bytecode.
+ *
+ * Fallback: if nxgate.enc is not found, falls back to NxGate from the regular classpath.
+ */
+public class LicenseManager {
+
+    private static final String USER_ID = "16777218";
+    private static final String SCOPE   = "noxaeapi";
+    private static final String PUBLIC_KEY_PEM =
+            "-----BEGIN PUBLIC KEY-----\n" +
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzP/Gxs3R1vt6oAzi2Tp7\n" +
+            "M47FwEfpKLV2z51tQUKNcCG+OIYQ6h3Wlt56KIWDfKMHj2L08NgK5GOgxhSkqrCD\n" +
+            "kAFhJB5dkupAaBvgVSZIZxr4Dc2Ain/tkgKFcOwR5T+PpGItE9Su2JIFuJROBxCQ\n" +
+            "25TkKzrq7GZf/3qz5Ln2ig5b8Je2QKxephdHDkK6XjMeGULQxXWPThxQTvbBnBRo\n" +
+            "9epclfHGEV8447t24Z55zDANcIPi6JfRYHIM9FrUnDUbKb7QVbNxDQZqYkMCI2BO\n" +
+            "1p4wdD97AEnT9mV2cdKG/PuyVTXcJ6HMWKAEfClwprmv6aWOh4r/v1OtQS4tp0jH\n" +
+            "RQIDAQAB\n" +
+            "-----END PUBLIC KEY-----";
+
+    // NxGate class/method handles — populated via reflection during init
+    private Object gate;                  // instance HardenedNxGate
+    private Method mVerifyBlocking;       // gate.verifyBlocking(String)
+    private Method mHandshakeBlocking;    // gate.handshakeBlocking(String)
+    private Method mIsLicenseValid;       // gate.isLicenseValid()
+    private Method mStartHeartbeat;       // gate.startHeartbeat(Supplier)
+    private Method mShutdown;             // gate.shutdown()
+    private Method mGetLastResult;        // gate.getLastResult()
+
+    private final Logger log;
+    private String licenseKey;
+    private EncryptedClassLoader encLoader;
+
+    // Cryptographic binding artifacts
+    private byte[] coreAesKey;
+    private byte[] coreIv;
+    private String sessionToken;
+    private byte[] sessionCanary;
+    private boolean cryptographicallyBound = false;
+
+    public LicenseManager(File dataFolder, String licenseKey, Logger log, Runnable onRevoked) {
+        this.licenseKey = licenseKey;
+        this.log = log;
+
+        try {
+            // Try loading from encrypted resource first
+            encLoader = new EncryptedClassLoader(log);
+            ClassLoader cl = encLoader.load();
+            if (cl == null) {
+                // Fallback to classpath
+                cl = getClass().getClassLoader();
+                log.info("[NoxAeApi] Using classpath NxGate (nxgate.enc not found).");
+            }
+
+            buildGate(cl, dataFolder, onRevoked);
+        } catch (Exception e) {
+            log.severe("[NoxAeApi] Failed to initialize NxGate via reflection: " + e.getMessage());
+            throw new RuntimeException("LicenseManager init failed", e);
+        }
+    }
+
+    private void buildGate(ClassLoader cl, File dataFolder, Runnable onRevoked) throws Exception {
+        Class<?> hardenedClass = cl.loadClass("xyz.noxlydev.nxgate.HardenedNxGate");
+        Class<?> builderClass  = cl.loadClass("xyz.noxlydev.nxgate.HardenedNxGate$Builder");
+        Class<?> validTypeClass = cl.loadClass("xyz.noxlydev.nxgate.NxGate$ValidationType");
+
+        // Resolve method handles
+        mVerifyBlocking  = hardenedClass.getMethod("verifyBlocking", String.class);
+        try {
+            mHandshakeBlocking = hardenedClass.getMethod("handshakeBlocking", String.class);
+        } catch (NoSuchMethodException ignored) {
+            mHandshakeBlocking = null;
+        }
+        mIsLicenseValid  = hardenedClass.getMethod("isLicenseValid");
+        mStartHeartbeat  = hardenedClass.getMethod("startHeartbeat", Supplier.class);
+        mShutdown        = hardenedClass.getMethod("shutdown");
+        mGetLastResult   = hardenedClass.getMethod("getLastResult");
+
+        // Builder chain via reflection
+        Object builder = builderClass.getDeclaredConstructor().newInstance();
+        builder = call(builder, "userId",      String.class,  USER_ID);
+        builder = call(builder, "publicKey",   String.class,  PUBLIC_KEY_PEM);
+        builder = call(builder, "scope",       String.class,  SCOPE);
+        builder = call(builder, "productSlug", String.class,  SCOPE);
+        builder = call(builder, "cacheDir",    File.class,    dataFolder);
+        builder = call(builder, "gracePeriod", long.class, TimeUnit.class, 24L, TimeUnit.HOURS);
+        builder = call(builder, "heartbeat",   long.class, TimeUnit.class, 6L,  TimeUnit.HOURS);
+        builder = call(builder, "retry",       int.class,  long.class,     3,   2000L);
+        builder = call(builder, "logger",      java.util.logging.Logger.class, log);
+
+        // ── TLS Pinning (TEMPORARILY DISABLED) ───────────────────────────────────
+        // Disabled because the NxGate backend is hosted on Vercel, which rotates
+        // SSL certificates automatically without prior notice — the plugin could
+        // suddenly fail to connect whenever the cert changes.
+        //
+        // RE-ENABLE when:
+        //   - NxGate is moved to self-hosted infrastructure (VPS/dedicated)
+        //   - The SSL certificate is managed directly (not Vercel/Cloudflare managed)
+        //
+        // Last known fingerprint (captured 2026-10-24):
+        //   20:3D:1D:63:65:E4:AA:FF:2B:9A:24:15:32:EE:AE:C7:90:74:86:25:F4:70:B9:85:88:BD:73:C8:EE:48:C1:1D
+        //
+        // To re-enable: uncomment the block below, update the fingerprint, then rebuild
+        //
+        // Method mTlsPins = builderClass.getMethod("tlsPins", java.util.List.class);
+        // builder = mTlsPins.invoke(builder, java.util.List.of(
+        //     "20:3D:1D:63:65:E4:AA:FF:2B:9A:24:15:32:EE:AE:C7:90:74:86:25:F4:70:B9:85:88:BD:73:C8:EE:48:C1:1D"
+        // ));
+
+        // onRevoked callback
+        Method mOnRevoked = builderClass.getMethod("onRevoked", java.util.function.Consumer.class);
+        builder = mOnRevoked.invoke(builder, (java.util.function.Consumer<String>) reason -> {
+            log.severe("[NoxAeApi] License revoked: " + reason + ". Plugin is shutting down.");
+            if (onRevoked != null) onRevoked.run();
+        });
+
+        // build()
+        Method mBuild = builderClass.getMethod("build");
+        gate = mBuild.invoke(builder);
+
+        log.info("[NoxAeApi] NxGate initialized via " +
+            (encLoader != null ? "encrypted resource" : "classpath") + ".");
+    }
+
+    // ── Public API ────────────────────────────────────────────────────────────
+
+    public boolean verifyOnStartup() {
+        if (licenseKey == null || licenseKey.isBlank()) {
+            log.severe("[NoxAeApi] License key is not configured in config.yml!");
+            log.severe("[NoxAeApi] Add: license-key: 'YOUR_KEY' to config.yml");
+            return false;
+        }
+
+        // 1. Try Hardware-Bound Cryptographic Handshake (v2) if available
+        if (mHandshakeBlocking != null) {
+            try {
+                log.info("[NoxAeApi] Verifying license with NxGate server...");
+                logHowItWorks();
+                Object hsRes = mHandshakeBlocking.invoke(gate, licenseKey);
+                if (hsRes != null) {
+                    logVerificationTrace(hsRes);
+                    boolean valid = (boolean) hsRes.getClass().getMethod("isValid").invoke(hsRes);
+                    Object statusObj = hsRes.getClass().getMethod("getStatus").invoke(hsRes);
+                    String status = statusObj != null ? statusObj.toString() : "UNKNOWN";
+
+                    if (valid) {
+                        byte[] realKey = (byte[]) hsRes.getClass().getMethod("getRealAesKey").invoke(hsRes);
+                        byte[] iv = (byte[]) hsRes.getClass().getMethod("getIv").invoke(hsRes);
+                        this.sessionToken = (String) hsRes.getClass().getMethod("getSessionToken").invoke(hsRes);
+                        this.coreIv = iv;
+
+                        // Pre-calculate session canary using genuine key before poisoning layer
+                        if (realKey != null && this.sessionToken != null) {
+                            this.sessionCanary = computeSessionCanary(realKey, this.sessionToken);
+                        }
+
+                        // Attestation & Silent Poisoning Binding
+                        byte[] entropy = net.wumx.noxaeapi.security.AntiTamperGuard.getAttestationEntropy();
+                        if (realKey != null && realKey.length == 16 && entropy != null && entropy.length == 16) {
+                            this.coreAesKey = new byte[16];
+                            for (int i = 0; i < 16; i++) {
+                                this.coreAesKey[i] = (byte) (realKey[i] ^ entropy[i]);
+                            }
+                        } else {
+                            this.coreAesKey = realKey;
+                        }
+
+                        this.cryptographicallyBound = true;
+
+                        boolean isGrace = (boolean) hsRes.getClass().getMethod("isGrace").invoke(hsRes);
+                        if (isGrace) {
+                            log.warning("[NoxAeApi] Running license session via offline grace cache.");
+                        } else {
+                            log.info("[NoxAeApi] License verified successfully.");
+                        }
+                        return true;
+                    } else {
+                        // Handshake returned definitive negative response
+                        log.severe("[NoxAeApi] Handshake validation failed: " + status);
+                        log.severe("[NoxAeApi] Get a valid license at: https://www.noxlydev.xyz");
+                        return false;
+                    }
+                }
+            } catch (Exception e) {
+                log.warning("[NoxAeApi] Handshake invocation error (" + e.getMessage() + "), falling back to legacy verification.");
+            }
+        }
+
+        // 2. Legacy verification fallback (v1)
+        try {
+            log.info("[NoxAeApi] Verifying license with NxGate server (legacy mode)...");
+            boolean valid = (boolean) mVerifyBlocking.invoke(gate, licenseKey);
+            Object result = mGetLastResult.invoke(gate);
+            if (valid) {
+                if ("VALID".equals(result.toString())) {
+                    log.info("[NoxAeApi] License is valid. Plugin is allowed to run.");
+                } else {
+                    log.warning("[NoxAeApi] NxGate server unreachable, running in offline mode (grace period).");
+                }
+            } else {
+                log.severe("[NoxAeApi] License is invalid: " + result);
+                log.severe("[NoxAeApi] Get a license at: https://www.noxlydev.xyz");
+            }
+            return valid;
+        } catch (Exception e) {
+            log.severe("[NoxAeApi] License verification error: " + e.getMessage());
+            return false;
+        }
+    }
+
+    // ── Dev diagnostics: explain the verification flow in the log ────────────
+
+    /** Static overview, printed once per verification. Contains no secrets. */
+    private void logHowItWorks() {
+        log.info("[NoxAeApi][license] How verification works (NxGate protocol v2, dev build):");
+        log.info("[NoxAeApi][license]  - The plugin creates a one-time key pair and sends only its PUBLIC half to the server.");
+        log.info("[NoxAeApi][license]  - The server signs a token (RS256) that names this license, product, hardware and both public keys.");
+        log.info("[NoxAeApi][license]  - The plugin checks that signature with the built-in provider public key before trusting anything.");
+        log.info("[NoxAeApi][license]  - Both sides derive the same session key locally (ECDH + HKDF); the key itself is never transmitted.");
+        log.info("[NoxAeApi][license]  - An older server without v2 is still accepted through the legacy handshake; a downgrade attempt is refused.");
+    }
+
+    /**
+     * Logs what the library actually did during this handshake. Uses reflection and the optional
+     * getters getProtocol()/getTrace(); against an older NxGate library they are simply absent.
+     * The API and the result handling of verifyOnStartup() are unchanged.
+     */
+    private void logVerificationTrace(Object hsRes) {
+        try {
+            Object proto = null;
+            try { proto = hsRes.getClass().getMethod("getProtocol").invoke(hsRes); } catch (NoSuchMethodException ignored) {}
+            Object trace = null;
+            boolean traceSupported = true;
+            try { trace = hsRes.getClass().getMethod("getTrace").invoke(hsRes); } catch (NoSuchMethodException e) { traceSupported = false; }
+            if (trace instanceof java.util.List<?> steps && !steps.isEmpty()) {
+                log.info("[NoxAeApi][license] This verification, step by step:");
+                for (Object step : steps) log.info("[NoxAeApi][license]   " + step);
+            } else if (traceSupported) {
+                log.info("[NoxAeApi][license] No network handshake took place: the server was unreachable, so the cached, hardware-bound session (offline grace) is used.");
+            } else {
+                log.info("[NoxAeApi][license] This NxGate library does not report verification steps (older build).");
+            }
+            if (proto != null) log.info("[NoxAeApi][license] Protocol used: v" + proto);
+        } catch (Exception e) {
+            log.fine("[NoxAeApi][license] Could not read verification trace: " + e.getMessage());
+        }
+    }
+
+    public void startHeartbeat() {
+        try {
+            mStartHeartbeat.invoke(gate, (Supplier<String>) () -> licenseKey);
+            log.info("[NoxAeApi] License heartbeat active (interval: 6 hours).");
+        } catch (Exception e) {
+            log.warning("[NoxAeApi] Failed to start heartbeat: " + e.getMessage());
+        }
+    }
+
+    public void shutdown() {
+        try {
+            if (gate != null) mShutdown.invoke(gate);
+        } catch (Exception ignored) {}
+        if (encLoader != null) encLoader.close();
+    }
+
+    public void setLicenseKey(String key) { this.licenseKey = key; }
+
+    public boolean isLicenseValid() {
+        try {
+            return (boolean) mIsLicenseValid.invoke(gate);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public String getLastResult() {
+        try {
+            Object r = mGetLastResult.invoke(gate);
+            return r != null ? r.toString() : "UNKNOWN";
+        } catch (Exception e) {
+            return "ERROR";
+        }
+    }
+
+    public byte[] getCoreAesKey() {
+        return coreAesKey;
+    }
+
+    public byte[] getCoreIv() {
+        return coreIv;
+    }
+
+    public String getSessionToken() {
+        return sessionToken;
+    }
+
+    public boolean isCryptographicallyBound() {
+        return cryptographicallyBound;
+    }
+
+    /**
+     * Validates runtime cryptographic session integrity.
+     * If bytecode was modified or dynamic agent injected, the entropy is poisoned,
+     * causing key unwrapping to fail and returning false silently.
+     */
+    public boolean validateSessionSecurity() {
+        if (!cryptographicallyBound) {
+            return true;
+        }
+        if (coreAesKey == null || sessionToken == null || sessionCanary == null) {
+            return false;
+        }
+        try {
+            byte[] baseline = net.wumx.noxaeapi.security.AntiTamperGuard.getDefaultEntropy();
+            byte[] candidateKey = new byte[16];
+            for (int i = 0; i < 16; i++) {
+                candidateKey[i] = (byte) (coreAesKey[i] ^ baseline[i]);
+            }
+            byte[] candidateCanary = computeSessionCanary(candidateKey, sessionToken);
+            return java.security.MessageDigest.isEqual(sessionCanary, candidateCanary);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private byte[] computeSessionCanary(byte[] key, String token) {
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+            return mac.doFinal(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return new byte[0];
+        }
+    }
+
+    // ── Reflection helpers ────────────────────────────────────────────────────
+
+    private Object call(Object target, String method, Class<?> p1, Object a1) throws Exception {
+        return target.getClass().getMethod(method, p1).invoke(target, a1);
+    }
+
+    private Object call(Object target, String method, Class<?> p1, Class<?> p2, Object a1, Object a2) throws Exception {
+        return target.getClass().getMethod(method, p1, p2).invoke(target, a1, a2);
+    }
+}

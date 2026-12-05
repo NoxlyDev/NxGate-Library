@@ -14,3 +14,4 @@ target/
 # OS
 .DS_Store
 Thumbs.db
+dist-dev/*-obfuscated.jar

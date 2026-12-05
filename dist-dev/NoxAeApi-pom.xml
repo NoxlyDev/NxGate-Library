@@ -1,0 +1,557 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>noxaeapi.wumx.net</groupId>
+    <artifactId>NoxAeApi</artifactId>
+    <version>1.5.3-dev</version>
+
+    <scm>
+        <developerConnection>scm:git:ssh://git@github.com/wumx/noxaeapi.git</developerConnection>
+        <tag>HEAD</tag>
+    </scm>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <java.version>21</java.version>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <javalin.version>6.7.0</javalin.version>
+        <javalin.openapi.version>6.7.0-1</javalin.openapi.version>
+    </properties>
+
+    <repositories>
+        <repository>
+            <id>noxly-repo</id>
+            <url>https://repo.noxlydev.xyz/releases</url>
+        </repository>
+        <repository>
+            <id>codemc-repo</id>
+            <url>https://repo.codemc.org/repository/maven-public/</url>
+        </repository>
+        <repository>
+            <id>placeholderapi</id>
+            <url>https://repo.extendedclip.com/content/repositories/placeholderapi/</url>
+        </repository>
+        <repository>
+            <id>jitpack.io</id>
+            <url>https://jitpack.io</url>
+        </repository>
+        <repository>
+            <id>papermc</id>
+            <url>https://repo.papermc.io/repository/maven-public/</url>
+        </repository>
+        <repository>
+            <id>reposilite-repository</id>
+            <url>https://maven.reposilite.com/snapshots</url>
+        </repository>
+        <repository>
+            <id>luckperms-repo</id>
+            <url>https://oss.sonatype.org/content/repositories/snapshots/</url>
+        </repository>
+        <repository>
+            <id>mcmmo-repo</id>
+            <url>https://nexus.neetgames.com/repository/maven-public</url>
+        </repository>
+    </repositories>
+
+    <dependencies>
+        <!-- NoxAuth API -->
+        <dependency>
+            <groupId>net.wumx</groupId>
+            <artifactId>noxauth-api</artifactId>
+            <version>1.0.8.7</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.isis.core</groupId>
+            <artifactId>commons</artifactId>
+            <version>0.2.0-incubating</version>
+        </dependency>
+
+        <!--
+            Paper API - MULTI-VERSION SUPPORT STRATEGY:
+            Kita sengaja compile terhadap versi TERLAMA yang mau didukung (1.21.4),
+            bukan versi terbaru. Karena Bukkit/Paper API bersifat backward-compatible
+            (method lama jarang dihapus tanpa deprecation period panjang), plugin yang
+            dicompile terhadap API lama akan tetap jalan di server API yang lebih baru,
+            termasuk skema penomoran baru "year.drop" (26.1, 26.2, dst) yang mulai
+            dipakai Mojang/Paper sejak awal 2026.
+            api-version di plugin.yml (1.21) sudah cukup longgar agar Paper tetap
+            me-load plugin ini di semua versi 1.21.x maupun 26.x+.
+            JANGAN bump ke artifact 26.x (mis. 26.2.build.X-stable) kecuali memang
+            butuh API baru yang tidak ada di 1.21.4 - karena itu justru mempersempit
+            kompatibilitas ke bawah.
+        -->
+        <dependency>
+            <groupId>io.papermc.paper</groupId>
+            <artifactId>paper-api</artifactId>
+            <version>1.21.4-R0.1-SNAPSHOT</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- mcMMO API (soft-dependency, only loaded if mcMMO is present on the server).
+             Version pinned to a confirmed release; check
+             https://nexus.neetgames.com/repository/maven-public for the latest
+             matching your server's mcMMO install if this becomes unavailable. -->
+        <dependency>
+            <groupId>com.gmail.nossr50.mcMMO</groupId>
+            <artifactId>mcMMO</artifactId>
+            <version>2.2.049</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- AuraSkills API (formerly Aurelium Skills), soft-dependency -->
+        <dependency>
+            <groupId>dev.aurelium</groupId>
+            <artifactId>auraskills-api-bukkit</artifactId>
+            <version>2.3.5</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!--
+            ExcellentEconomy (formerly CoinsEngine) is accessed entirely via
+            reflection in ExcellentEconomyWrapper.java Ã¢â‚¬â€ no su.nightexpress.*
+            class is ever imported at compile time, so no Maven dependency is
+            needed for it (or for NightCore, which was only pulled in
+            previously to resolve ExcellentCurrency's supertype). This is what
+            lets a single jar support both the pre-rename CoinsEngine API and
+            the post-rename ExcellentEconomy API, whichever one the server
+            actually has installed.
+        -->
+
+        <!-- Javalin HTTP Server -->
+        <dependency>
+            <groupId>io.javalin</groupId>
+            <artifactId>javalin</artifactId>
+            <version>${javalin.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.javalin.community.openapi</groupId>
+            <artifactId>javalin-openapi-plugin</artifactId>
+            <version>${javalin.openapi.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.javalin.community.openapi</groupId>
+            <artifactId>javalin-swagger-plugin</artifactId>
+            <version>${javalin.openapi.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.javalin.community.ssl</groupId>
+            <artifactId>ssl-plugin</artifactId>
+            <version>${javalin.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.15.2</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-lang3</artifactId>
+            <version>3.1</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>1.26.1</version>
+        </dependency>
+        <dependency>
+            <groupId>commons-io</groupId>
+            <artifactId>commons-io</artifactId>
+            <version>2.13.0</version>
+        </dependency>
+
+        <!-- Vault -->
+        <dependency>
+            <groupId>net.milkbowl.vault</groupId>
+            <artifactId>VaultAPI</artifactId>
+            <version>1.7</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- NBT API -->
+        <dependency>
+            <groupId>de.tr7zw</groupId>
+            <artifactId>item-nbt-api-plugin</artifactId>
+            <version>2.13.2</version>
+        </dependency>
+
+        <!-- Logging -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-jdk14</artifactId>
+            <version>2.0.9</version>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>2.0.9</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+            <version>2.20.0</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-core</artifactId>
+            <version>2.20.0</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- PlaceholderAPI -->
+        <dependency>
+            <groupId>me.clip</groupId>
+            <artifactId>placeholderapi</artifactId>
+            <version>2.11.5</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Guava -->
+        <dependency>
+            <groupId>com.google.guava</groupId>
+            <artifactId>guava</artifactId>
+            <version>32.1.2-jre</version>
+        </dependency>
+
+        <!-- LuckPerms -->
+        <dependency>
+            <groupId>net.luckperms</groupId>
+            <artifactId>api</artifactId>
+            <version>5.4</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- AuthMe Reloaded (soft-dependency, provided scope Ã¢â‚¬â€ available on CodeMC) -->
+        <dependency>
+            <groupId>fr.xephi</groupId>
+            <artifactId>authme</artifactId>
+            <version>5.6.0-SNAPSHOT</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- FastLogin: no reliable public Maven artifact Ã¢â‚¬â€ accessed via reflection at runtime -->
+        <!-- BetterTeams: no reliable public Maven artifact Ã¢â‚¬â€ accessed via reflection at runtime -->
+
+        <!-- NxGate Ã¢â‚¬â€ license validation library dari Noxly repo -->
+        <dependency>
+            <groupId>xyz.noxlydev.nxgate</groupId>
+            <artifactId>nxgate</artifactId>
+            <version>1.2.0-dev</version>
+        </dependency>
+
+        <!-- RankForge API -->
+        <dependency>
+            <groupId>xyz.noxlydev</groupId>
+            <artifactId>RankForge</artifactId>
+            <version>1.0.0</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Test dependencies -->
+        <dependency>
+            <groupId>org.mockbukkit.mockbukkit</groupId>
+            <artifactId>mockbukkit-v1.21</artifactId>
+            <version>4.0.0</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.konghq</groupId>
+            <artifactId>unirest-java</artifactId>
+            <version>3.14.5</version>
+            <classifier>standalone</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+            <version>5.9.2</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <version>5.9.2</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!--
+            Resource filtering: plugin.yml pakai ${project.version} yang akan
+            di-replace otomatis oleh Maven pas build dengan <version> di atas.
+            Jadi cukup ganti version di SATU tempat ini, tidak perlu edit
+            plugin.yml manual lagi setiap rilis.
+        -->
+        <resources>
+            <!-- File text (plugin.yml dll) Ã¢â‚¬â€ filtering aktif untuk ${project.version} -->
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+                <excludes>
+                    <!-- Binary resource Ã¢â‚¬â€ jangan di-filter, akan corrupt -->
+                    <exclude>**/*.enc</exclude>
+                    <exclude>**/*.bin</exclude>
+                    <exclude>**/*.dat</exclude>
+                </excludes>
+            </resource>
+            <!-- Binary resource Ã¢â‚¬â€ copy as-is tanpa filtering -->
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+                <includes>
+                    <include>**/*.enc</include>
+                    <include>**/*.bin</include>
+                    <include>**/*.dat</include>
+                </includes>
+            </resource>
+        </resources>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.11.0</version>
+                <configuration>
+                    <annotationProcessorPaths>
+                        <annotationProcessorPath>
+                            <groupId>io.javalin.community.openapi</groupId>
+                            <artifactId>openapi-annotation-processor</artifactId>
+                            <version>${javalin.openapi.version}</version>
+                        </annotationProcessorPath>
+                    </annotationProcessorPaths>
+                    <release>${maven.compiler.release}</release>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-release-plugin</artifactId>
+                <version>3.0.1</version>
+                <configuration>
+                    <tagNameFormat>v@{project.version}</tagNameFormat>
+                    <preparationGoals>clean verify com.google.code.maven-replacer-plugin:replacer:replace scm:checkin
+                        -Dmessage="Incrementing plugin.yml version"
+                    </preparationGoals>
+                    <completionGoals>com.google.code.maven-replacer-plugin:replacer:replace scm:checkin
+                        -Dmessage="Setting plugin.yml version: ${project.version}"
+                    </completionGoals>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>com.google.code.maven-replacer-plugin</groupId>
+                <artifactId>replacer</artifactId>
+                <version>1.5.3</version>
+                <executions>
+                    <execution>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>replace</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <basedir>${basedir}</basedir>
+                    <file>${project.basedir}/src/main/resources/plugin.yml</file>
+                    <regex>true</regex>
+                    <regexFlags>
+                        <regexFlag>MULTILINE</regexFlag>
+                    </regexFlags>
+                    <replacements>
+                        <replacement>
+                            <token>^version: [a-zA-Z0-9.-]+$</token>
+                            <value>version: ${project.version}</value>
+                        </replacement>
+                    </replacements>
+                </configuration>
+            </plugin>
+
+            <!--
+                STEP 1: maven-shade membuat fat JAR dari semua dependency.
+                Output: target/NoxAeApi-0.6.5-pre-relase.jar
+                Ini adalah fat JAR yang belum diobfus.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.0</version>
+                <configuration>
+                    <!--
+                        KRITIS: minimizeJar=false saat shade.
+                        Biarkan ProGuard yang membuang class tidak terpakai.
+                        Jika minimizeJar=true, shade bisa membuang class yang
+                        dibutuhkan ProGuard dan menyebabkan konflik referensi.
+                    -->
+                    <minimizeJar>false</minimizeJar>
+                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                    <filters>
+                        <filter>
+                            <artifact>*:*</artifact>
+                            <excludes>
+                                <exclude>META-INF/*.SF</exclude>
+                                <exclude>META-INF/*.DSA</exclude>
+                                <exclude>META-INF/*.RSA</exclude>
+                                <exclude>META-INF/LICENSE</exclude>
+                                <exclude>META-INF/LICENSE.txt</exclude>
+                                <exclude>META-INF/NOTICE</exclude>
+                                <exclude>META-INF/NOTICE.txt</exclude>
+                                <exclude>META-INF/DEPENDENCIES</exclude>
+                                <exclude>META-INF/MANIFEST.MF</exclude>
+                                <exclude>META-INF/versions/*/module-info.class</exclude>
+                                <exclude>module-info.class</exclude>
+                                <exclude>META-INF/versions/9/OSGI-INF/MANIFEST.MF</exclude>
+                                <exclude>LICENSE.txt</exclude>
+                            </excludes>
+                        </filter>
+                        <filter>
+                            <artifact>de.tr7zw:item-nbt-api-plugin</artifact>
+                            <excludes>
+                                <exclude>plugin.yml</exclude>
+                            </excludes>
+                        </filter>
+                        <filter>
+                            <artifact>org.eclipse.jetty:jetty-http</artifact>
+                            <excludes>
+                                <exclude>META-INF/services/org.eclipse.jetty.http.HttpFieldPreEncoder</exclude>
+                            </excludes>
+                        </filter>
+                        <filter>
+                            <artifact>org.eclipse.jetty.websocket:websocket-jetty-server</artifact>
+                            <excludes>
+                                <exclude>META-INF/services/org.eclipse.jetty.webapp.Configuration</exclude>
+                            </excludes>
+                        </filter>
+                        <filter>
+                            <artifact>org.eclipse.jetty:jetty-alpn-java-server</artifact>
+                            <excludes>
+                                <exclude>META-INF/services/org.eclipse.jetty.io.ssl.ALPNProcessor$Server</exclude>
+                            </excludes>
+                        </filter>
+                    </filters>
+                </configuration>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+                STEP 2: ProGuard obfuskasi fat JAR dari shade.
+                Input : target/NoxAeApi-0.6.5-pre-relase.jar  (fat JAR hasil shade)
+                Output: target/NoxAeApi-0.6.5-pre-relase-obfuscated.jar
+
+                SOLUSI UTAMA:
+                - <libs> TIDAK diisi dependency Maven Ã¢â‚¬â€ karena semua sudah ada di fat JAR.
+                - ProGuard hanya perlu tahu JDK modules sebagai library.
+                - Semua warning "library class depends on program class" hilang karena
+                  tidak ada library yang di-pass ke ProGuard selain JDK.
+                - proguard.pro menggunakan -injars dengan filter agar hanya class
+                  net.wumx.noxaeapi.** dan xyz.noxlydev.nxgate.** yang diobfus.
+                  Sisanya di-pass through (-libraryjars dari fat JAR itu sendiri).
+
+                CATATAN (2026-08): proguard-maven-plugin (wvengen) tetap menambahkan
+                seluruh classpath compile/provided project sebagai -libraryjars
+                secara otomatis, terlepas dari isi <libs> di atas Ã¢â‚¬â€ makanya jar
+                dependency provided (mis. ExcellentEconomy) tetap ikut dibaca ProGuard
+                walau tidak dibundle ke fat JAR. proguard-base di-bump ke 7.8.2 (dari
+                7.4.2) supaya bisa parse classfile dependency yang dikompilasi dengan
+                JDK/Java versi lebih baru (mis. classfile version 69 = Java 25) tanpa
+                IOException "Unsupported version number".
+            -->
+            <plugin>
+                <groupId>com.github.wvengen</groupId>
+                <artifactId>proguard-maven-plugin</artifactId>
+                <version>2.6.1</version>
+                <executions>
+                    <execution>
+                        <id>obfuscate</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>proguard</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <maxMemory>768m</maxMemory>
+                    <includeDependency>false</includeDependency>
+                    <injar>${project.build.finalName}.jar</injar>
+                    <outjar>${project.build.finalName}-obfuscated.jar</outjar>
+                    <outputDirectory>${project.build.directory}</outputDirectory>
+
+                    <!--
+                        HANYA JDK modules sebagai library.
+                        Jangan masukkan dependency Maven di sini Ã¢â‚¬â€ semuanya
+                        sudah ada di dalam fat JAR (injar).
+                    -->
+                    <libs>
+                        <lib>${java.home}/jmods/java.base.jmod</lib>
+                        <lib>${java.home}/jmods/java.logging.jmod</lib>
+                        <lib>${java.home}/jmods/java.net.http.jmod</lib>
+                        <lib>${java.home}/jmods/java.sql.jmod</lib>
+                        <lib>${java.home}/jmods/java.management.jmod</lib>
+                        <lib>${java.home}/jmods/java.naming.jmod</lib>
+                        <lib>${java.home}/jmods/java.desktop.jmod</lib>
+                        <lib>${java.home}/jmods/java.xml.jmod</lib>
+                    </libs>
+
+                    <proguardInclude>${project.basedir}/proguard.pro</proguardInclude>
+
+                    <options>
+                        <!-- Suppress duplicate class warnings dari fat JAR -->
+                        <option>-ignorewarnings</option>
+                    </options>
+                </configuration>
+                <dependencies>
+                    <!--
+                        Dibump dari 7.4.2 -> 7.8.2 (stable terbaru per Des 2025).
+
+                        PENTING: proguard-core WAJIB di-pin eksplisit juga di sini,
+                        sama seperti proguard-base. proguard-maven-plugin (wvengen)
+                        membawa dependency proguard-core versi lamanya sendiri di
+                        descriptor plugin; karena itu di-declare lebih "dekat" ke
+                        root, Maven's nearest-wins dependency mediation akan pilih
+                        versi lama plugin itu (mis. 9.1.1) meskipun proguard-base
+                        7.8.2 sebetulnya minta proguard-core 9.2.0. Kalau tidak
+                        di-pin manual, ProGuard tetap jalan dengan proguard-core
+                        lama dan gagal parse classfile Java versi baru (mis. Java 25
+                        / classfile version 69) walau proguard-base sudah dinaikkan.
+                    -->
+                    <dependency>
+                        <groupId>com.guardsquare</groupId>
+                        <artifactId>proguard-base</artifactId>
+                        <version>7.8.2</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>com.guardsquare</groupId>
+                        <artifactId>proguard-core</artifactId>
+                        <version>9.2.0</version>
+                    </dependency>
+                </dependencies>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.1.2</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+
+
+
+
+
+
+
+
+
+
+
