@@ -98,6 +98,10 @@ public class LicenseManager {
         builder = call(builder, "gracePeriod", long.class, TimeUnit.class, 24L, TimeUnit.HOURS);
         builder = call(builder, "heartbeat",   long.class, TimeUnit.class, 6L,  TimeUnit.HOURS);
         builder = call(builder, "retry",       int.class,  long.class,     3,   2000L);
+        // The backend in production may not issue signed tokens yet (token v2 is rolling out).
+        // Default: accept both (signed token when present, signed nonce otherwise). Once every
+        // backend issues tokens, start the server with -Dnxgate.requireToken=true to be strict.
+        builder = call(builder, "requireToken", boolean.class, Boolean.getBoolean("nxgate.requireToken"));
         builder = call(builder, "logger",      java.util.logging.Logger.class, log);
 
         // ── TLS Pinning (TEMPORARILY DISABLED) ───────────────────────────────────

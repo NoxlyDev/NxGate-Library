@@ -8,6 +8,7 @@
 
 * **Library:** bundled NxGate is now `1.2.0-dev` (`pom.xml` dependency and `nxgate.enc`). Handshake protocol v2 (ephemeral ECDH + HKDF session key, signed token binding both keys, downgrade rejection) with automatic fallback to the legacy handshake on older backends.
 * **`LicenseManager`:** during `verifyOnStartup()` the log now shows how verification works and the steps this very handshake performed (`[NoxAeApi][license] ...`), read from the optional `HandshakeResult#getTrace()/getProtocol()` via reflection. No keys, IVs or tokens are logged; the license key is masked.
+* **Token policy:** `requireToken` is now `false` by default so this build also works with backends that do not issue signed tokens yet (the legacy signed-nonce check still applies, and a v2 downgrade is still refused). Strict mode: start the server with `-Dnxgate.requireToken=true`.
 * **API unchanged:** same reflection surface (`HardenedNxGate.verifyBlocking/handshakeBlocking/isLicenseValid/startHeartbeat/shutdown/getLastResult`, `HandshakeResult` getters, `Builder`). `getRealAesKey()/getIv()/getSessionToken()` stay populated, so the cryptographic binding and `validateSessionSecurity()` work as before.
 * **Not changed yet (see backend docs/PHASE3):** `EncryptedClassLoader` still writes a temp jar and `AntiTamperGuard` still sets `jdk.attach.allowAttachSelf`; both are listed there as follow-ups.
 
