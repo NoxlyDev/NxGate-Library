@@ -35,7 +35,7 @@ public class NxGate {
         return sb.toString();
     }
 
-    private static final String LIB_VERSION = "nxgate/1.1.0";
+    private static final String LIB_VERSION = "nxgate/1.0.11";
 
     private String userId;
     private String publicRsaKey;
@@ -364,6 +364,7 @@ public class NxGate {
         HttpURLConnection con = (HttpURLConnection) url.openConnection();
         con.setRequestMethod("POST");
         con.setRequestProperty("User-Agent", LIB_VERSION);
+        con.setRequestProperty("X-NxGate-Client", LIB_VERSION);
         con.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         con.setRequestProperty("Accept", "application/json");
         con.setDoOutput(true);
@@ -432,6 +433,7 @@ public class NxGate {
         HttpURLConnection con = (HttpURLConnection) url.openConnection();
         con.setRequestMethod("GET");
         con.setRequestProperty("User-Agent", LIB_VERSION);
+        con.setRequestProperty("X-NxGate-Client", LIB_VERSION);
         con.setConnectTimeout(connectTimeoutMs);
         con.setReadTimeout(readTimeoutMs);
 
